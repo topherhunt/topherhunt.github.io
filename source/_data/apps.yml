@@ -31,8 +31,9 @@
       description: A fast, fully offline Mac spreadsheet editor for CSV and Excel files that feels like Google Sheets, and never mangles what it can't display.
     - name: Yammer
       emoji: 🎙️
-      coming_soon: true
-      url: https://github.com/topherhunt/yammer
+      thumb: /assets/images/apps/yammer.jpg
+      icon: /assets/images/apps/yammer-icon.png
+      url: https://yammer.topherhunt.com
       description: A fully voice-driven, AI-powered rich text editor.
 
 - category: Games
