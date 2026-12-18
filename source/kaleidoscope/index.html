@@ -14,15 +14,158 @@
       pointer-events: none; transition: opacity 1.2s;
     }
     .hint.gone { opacity: 0; }
+    .sound {
+      position: fixed; right: 18px; bottom: 22px; padding: 6px 10px;
+      font: 13px Georgia, serif; letter-spacing: .08em; color: rgba(235, 238, 255, .55);
+      background: rgba(10, 12, 30, .35); border: 1px solid rgba(235, 238, 255, .18); border-radius: 4px;
+      cursor: pointer;
+    }
+    .sound:hover { color: rgba(235, 238, 255, .85); }
     .fail { color: #ccd; font: 16px Georgia, serif; padding: 40px; }
   </style>
 </head>
 <body>
   <canvas class="qa-kaleidoscope"></canvas>
   <div class="hint qa-hint">drag to turn</div>
+  <button class="sound qa-sound" type="button">sound on</button>
 
   <script>
   'use strict';
+
+  // Ambient drone: octave-stacked voices, each swelling on its own slow period. Spinning bends,
+  // beats and smears the chord; the chamber angle and the light's position set the voicing, so
+  // each place in the hall has its own sound. Voice i follows hidden dimension i of the light.
+  // Everything passes a 3.2 kHz ceiling and a compressor so no warp can turn shrill or loud.
+  function createSoundscape() {
+    const ctx = new AudioContext();
+    const ROOT = 55;
+
+    function node(make, params) {
+      const n = make.call(ctx);
+      for (const [k, v] of Object.entries(params)) {
+        if (n[k] instanceof AudioParam) n[k].value = v; else n[k] = v;
+      }
+      return n;
+    }
+    const gain = v => node(ctx.createGain, { gain: v });
+    const filter = (type, frequency, Q) => node(ctx.createBiquadFilter, { type, frequency, Q });
+    const osc = (type, frequency, detune = 0) => node(ctx.createOscillator, { type, frequency, detune });
+
+    // Dark, slowly decaying stereo noise as a reverb impulse.
+    function impulse(seconds) {
+      const len = Math.round(ctx.sampleRate * seconds);
+      const buf = ctx.createBuffer(2, len, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = buf.getChannelData(ch);
+        let y = 0;
+        for (let i = 0; i < len; i++) {
+          y += (Math.random() * 2 - 1 - y) * .2;
+          d[i] = y * (1 - i / len) ** 2.5;
+        }
+      }
+      return buf;
+    }
+
+    const master = gain(0);
+    const ceiling = filter('lowpass', 3200, .5);
+    const comp = node(ctx.createDynamicsCompressor, { threshold: -24, knee: 18, ratio: 4, attack: .02, release: .4 });
+    comp.connect(ceiling).connect(master).connect(ctx.destination);
+
+    // Voices sum into `bus`; `tone` is the sweeping resonant filter everything passes.
+    const bus = gain(1), direct = gain(1), tone = filter('lowpass', 700, .7);
+    bus.connect(direct).connect(tone);
+
+    // Ring modulation: a gain whose gain is a low oscillator multiplies the chord into sidebands.
+    const ringIn = gain(0), ringLevel = gain(0), ringOsc = osc('sine', 40);
+    ringOsc.connect(ringIn.gain);
+    bus.connect(ringIn).connect(ringLevel).connect(tone);
+
+    const dry = gain(.55);
+    tone.connect(dry).connect(comp);
+    // Echo whose delay time wobbles while warping, which bends the pitch of the repeats.
+    const delay = node(ctx.createDelay, { delayTime: .33 }), feedback = gain(.38), echoes = gain(.3);
+    const darken = filter('lowpass', 1400, .5);
+    tone.connect(delay).connect(darken).connect(feedback).connect(delay);
+    darken.connect(echoes).connect(comp);
+    const verb = node(ctx.createConvolver, { buffer: impulse(4.5) }), space = gain(.5);
+    tone.connect(verb);
+    echoes.connect(verb);
+    verb.connect(space).connect(comp);
+
+    const PARTIALS = [
+      { ratio: 1, level: .3,  type: 'sine',     swell: 17, bend: -.35, pan: 0,    k: 1 },
+      { ratio: 2, level: .36, type: 'sine',     swell: 11, bend: .5,   pan: -.3,  k: 2 },
+      { ratio: 3, level: .22, type: 'triangle', swell: 13, bend: -.8,  pan: .35,  k: 3 },
+      { ratio: 4, level: .34, type: 'triangle', swell: 7,  bend: 1,    pan: -.45, k: 1 },
+      { ratio: 6, level: .16, type: 'sine',     swell: 19, bend: -1.3, pan: .5,   k: 4 },
+      { ratio: 8, level: .12, type: 'sine',     swell: 23, bend: .75,  pan: -.15, k: 3 },
+    ];
+    const voices = PARTIALS.map((p, i) => {
+      const f = ROOT * p.ratio;
+      const oscs = [osc(p.type, f, -4), osc(p.type, f, 4 + i)];
+      const mix = gain(p.level / 2), swell = gain(.6), place = gain(.7);
+      const panner = node(ctx.createStereoPanner, { pan: p.pan });
+      const lfo = osc('sine', 1 / p.swell), depth = gain(.4);
+      lfo.connect(depth).connect(swell.gain);
+      oscs.forEach(o => o.connect(mix));
+      mix.connect(swell).connect(place).connect(panner).connect(bus);
+      [...oscs, lfo].forEach(o => o.start());
+      return { ...p, oscs, place, panner, phase: i * 1.9 };
+    });
+
+    // A soft "searching the dial" tone with vibrato, plus faint hiss, both heard only while warping.
+    const tuner = osc('sine', ROOT * 6), tunerLevel = gain(0);
+    const vibrato = osc('sine', 5.5), vibratoDepth = gain(0);
+    vibrato.connect(vibratoDepth).connect(tuner.frequency);
+    tuner.connect(tunerLevel).connect(tone);
+    const noise = node(ctx.createBufferSource, { buffer: impulse(2), loop: true });
+    const hissBand = filter('bandpass', 700, 1.2), hiss = gain(0);
+    noise.connect(hissBand).connect(hiss).connect(tone);
+    [ringOsc, tuner, vibrato, noise].forEach(o => o.start());
+
+    const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+    let lastUpdate = 0;
+
+    return {
+      ctx,
+      fadeTo(level) { master.gain.setTargetAtTime(level, ctx.currentTime, 1.2); },
+      // velocity: the view's spin rate. chamber: its angle. x, y: the light's position, -1..1 across
+      // the page (y up). agree[i]: how well hidden dimension i lines up under the light (0..1).
+      update({ velocity, chamber, t, x, y, agree }) {
+        const T = ctx.currentTime;
+        if (T - lastUpdate < .04) return;
+        lastUpdate = T;
+        const w = Math.tanh(Math.abs(velocity) / 3), dir = Math.sign(velocity);
+        const up = clamp((y + 1) / 2, 0, 1), far = clamp(Math.hypot(x, y) / 1.2, 0, 1);
+        const at = (param, v, glide = .15) => param.setTargetAtTime(v, T, glide);
+        const wave = (k, phase) => .5 + .5 * Math.sin(chamber * k + phase);
+
+        voices.forEach((v, i) => {
+          // Across the page the fifths drift sharp or flat against the octaves.
+          const sour = v.ratio % 3 === 0 ? 30 * x : 0;
+          const cents = sour + dir * v.bend * w * 140 + Math.sin(t * (1.3 + i * .7)) * w * 35;
+          v.oscs.forEach((o, j) => at(o.detune, (j ? 4 + i : -4) + cents, .12));
+          at(v.place.gain, (.3 + .7 * wave(v.k, v.phase)) * (.4 + .6 * agree[i]), .25);
+          at(v.panner.pan, clamp(v.pan + .35 * x + w * .45 * Math.sin(t * (.9 + i * .37) + i), -1, 1), .2);
+        });
+        at(direct.gain, 1 - .15 * w);
+        at(ringOsc.frequency, 28 + 60 * wave(2, .7), .2);
+        at(ringLevel.gain, .7 * w);
+        // Higher on the page is brighter and roomier; further from the centre, the echoes run deeper.
+        at(tone.frequency, 380 + 380 * wave(1, 0) + 340 * up + 900 * w);
+        at(tone.Q, .7 + 2.8 * w, .2);
+        at(space.gain, .3 + .45 * up, .3);
+        at(delay.delayTime, .25 + .3 * far + .09 * w * Math.sin(t * 1.7), .4);
+        at(feedback.gain, .25 + .27 * far, .3);
+        const dial = ROOT * 6 * 2 ** (.9 * Math.sin(chamber * 3 + 1));
+        at(tuner.frequency, dial, .1);
+        at(vibratoDepth.gain, 12 * w);
+        at(tunerLevel.gain, .09 * w, .1);
+        at(hissBand.frequency, dial * 2, .1);
+        at(hiss.gain, .05 * w, .1);
+      },
+    };
+  }
 
   // Mulberry32: tiny seeded PRNG so the texture varies per seed but stays deterministic.
   function rng(seed) {
@@ -115,6 +258,9 @@
   uniform float uRim;      // radius of the lit circle, device px
   uniform float uTime;
   uniform sampler2D uTex;
+  uniform vec2 uLight;     // the pointer's light, in the same space as u below
+  uniform vec4 uDim[6];    // hidden dimensions: (direction.xy, frequency, mirror flip)
+  uniform float uPsi[6];   // the light's phase along each hidden dimension
   out vec4 color;
 
   mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
@@ -140,6 +286,57 @@
     return p;
   }
 
+  // Which facet u is in, with each mirror triangle split into split^2 sub-facets. The tiling is
+  // three families of parallel lines dot(u, n) = 1 + k * 3 / split; the facet's centre is the
+  // least-squares point between its three bounding strips.
+  vec2 facetCentre(vec2 u, float split, out float flipped) {
+    float step = 3. / split;
+    vec2 centre = vec2(0.);
+    float ks = 0.;
+    for (int j = 0; j < 3; j++) {
+      float a = 1.5707963 + float(j) * 2.0943951;
+      vec2 n = vec2(cos(a), sin(a));
+      float k = floor((dot(u, n) - 1.) / step);
+      centre += step * (k + .5) * n;
+      ks += k;
+    }
+    flipped = mod(ks, 2.);
+    return centre * (2. / 3.);
+  }
+
+  // Light in the hall: each facet sits somewhere along six hidden dimensions, and a facet is lit
+  // where enough of them agree with the light's phase. Dimensions 0-2 light whole mirror triangles,
+  // 3-5 their nine sub-facets. The facets under the pointer always glow; the rest flare in patterned
+  // constellations that shift at different rates as the pointer moves.
+  vec3 hallLight(vec2 u, vec2 p, out float spot) {
+    float flipCoarse, flipFine;
+    vec2 coarse = facetCentre(u, 1., flipCoarse), fine = facetCentre(u, 3., flipFine);
+    float b[6];
+    float wash = 0.;
+    for (int k = 0; k < 6; k++) {
+      vec4 d = uDim[k];
+      vec2 centre = k < 3 ? coarse : fine;
+      float flipped = k < 3 ? flipCoarse : flipFine;
+      float ph = d.z * dot(centre, d.xy) + 3.14159265 * flipped * d.w - uPsi[k];
+      b[k] = pow(.5 + .5 * cos(ph), 3.);
+      wash += b[k] / 6.;
+    }
+    vec2 off = fine - uLight;
+    float near = exp(-dot(off, off) / 3.);
+    float beamA = b[0] * b[1] * b[2], beamB = b[3] * b[4] * b[5];
+
+    // Each facet also shows a mirrored image of the light, displaced by its own phases.
+    float unused;
+    vec2 image = fold(uLight, unused) + .45 * vec2(b[1] - b[2], b[4] - b[3]);
+    vec2 toImage = p - image;
+    spot = exp(-dot(toImage, toImage) / .22) * (.12 + .8 * near + 1.6 * beamA + 1.4 * beamB);
+
+    return vec3(.42 + .6 * wash)
+      + vec3(1., 1., 1.08) * 1.1 * near
+      + vec3(.72, .98, 1.2) * 1.6 * beamA
+      + vec3(1.15, .78, 1.15) * 1.4 * beamB;
+  }
+
   void main() {
     vec2 q = gl_FragCoord.xy - .5 * uRes;
     float dist = length(q);
@@ -154,6 +351,17 @@
     // Faint chromatic split that grows toward the rim.
     vec2 split = rot(uChamber) * normalize(p + 1e-4) * .0018 * dist / uRes.y;
     vec3 c = vec3(texture(uTex, st + split).r, texture(uTex, st).g, texture(uTex, st - split).b);
+
+    // Dark facets lose colour, lit ones gain it; the light's own image is added as glow.
+    float spot;
+    vec3 light = hallLight(u, p, spot);
+    float level = dot(light, vec3(1. / 3.));
+    c *= light;
+    float lum = dot(c, vec3(.3, .55, .15));
+    c = max(vec3(0.), mix(vec3(lum), c, mix(.72, 1.35, smoothstep(.3, 1.4, level))));
+    c += vec3(.55, .72, 1.) * .35 * spot;
+    // Soft shoulder so bright facets bloom toward white instead of clipping.
+    c = mix(c, .8 + (c - .8) / (1. + 1.6 * (c - .8)), step(.8, c));
 
     // Mirror joins: a hairline highlight with a soft shadow beside it.
     float px = seam * uCell / uPixel;
@@ -190,7 +398,7 @@
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
   gl.useProgram(prog);
   const U = {};
-  for (const name of ['uRes', 'uPixel', 'uCell', 'uView', 'uChamber', 'uSlide', 'uReach', 'uRim', 'uTime', 'uTex']) {
+  for (const name of ['uRes', 'uPixel', 'uCell', 'uView', 'uChamber', 'uSlide', 'uReach', 'uRim', 'uTime', 'uTex', 'uLight', 'uDim', 'uPsi']) {
     U[name] = gl.getUniformLocation(prog, name);
   }
 
@@ -212,6 +420,54 @@
   const born = performance.now();
   let last = born;
 
+  // Six hidden dimensions shared by the light and the drone: golden-angle directions, unrelated
+  // frequencies, and a different rate (`gear`, some backwards) at which the light moves along each.
+  const DIMS = [
+    { freq: .55, gear: 1, flip: 1, drift: .05 },
+    { freq: .83, gear: -1.3, flip: 0, drift: -.08 },
+    { freq: 1.21, gear: 2.1, flip: 1, drift: .11 },
+    { freq: .47, gear: -.6, flip: 1, drift: -.04 },
+    { freq: 1.73, gear: 3.4, flip: 0, drift: .13 },
+    { freq: .29, gear: 1.6, flip: 1, drift: .07 },
+  ].map((d, k) => ({ ...d, dir: [Math.cos(k * 2.39996 + .3), Math.sin(k * 2.39996 + .3)] }));
+  gl.uniform4fv(U.uDim, DIMS.flatMap(d => [...d.dir, d.freq, d.flip]));
+
+  // The light, in CSS px from the page centre (y up). It follows the pointer, hovering included;
+  // with no pointer for a while (or on touch screens) it wanders on its own.
+  let pointer = null, pointerAt = -1e9;
+  const light = { x: 0, y: 0 };
+  addEventListener('pointermove', e => {
+    pointer = { x: e.clientX - innerWidth / 2, y: innerHeight / 2 - e.clientY };
+    pointerAt = performance.now();
+  });
+
+  // Browsers only allow audio after a gesture, so the soundscape starts on the first drag.
+  const SOUND_LEVEL = .35;
+  const soundButton = document.querySelector('.sound');
+  let sound = null, soundOn = true, lastView = 0, audioVelocity = 0, suspendTimer = 0;
+  function startSound() {
+    if (!soundOn) return;
+    if (!sound) sound = createSoundscape();
+    clearTimeout(suspendTimer);
+    sound.ctx.resume();
+    sound.fadeTo(SOUND_LEVEL);
+  }
+  function stopSound() {
+    if (!sound) return;
+    sound.fadeTo(0);
+    clearTimeout(suspendTimer);
+    suspendTimer = setTimeout(() => sound.ctx.suspend(), 4000);
+  }
+  soundButton.addEventListener('click', () => {
+    soundOn = !soundOn;
+    soundButton.textContent = soundOn ? 'sound on' : 'sound off';
+    soundOn ? startSound() : stopSound();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!sound || !soundOn) return;
+    document.hidden ? sound.ctx.suspend() : sound.ctx.resume();
+  });
+
   function angleAt(e) {
     const b = canvas.getBoundingClientRect();
     return { a: Math.atan2(e.clientY - b.top - b.height / 2, e.clientX - b.left - b.width / 2),
@@ -225,6 +481,7 @@
     canvas.setPointerCapture(e.pointerId);
     canvas.classList.add('dragging');
     hint.classList.add('gone');
+    startSound();
   });
   canvas.addEventListener('pointermove', e => {
     if (!drag) return;
@@ -244,6 +501,8 @@
     if (performance.now() - drag.t > 80) spin = 0; // paused before letting go
     drag = null;
     canvas.classList.remove('dragging');
+    // iOS Safari only unlocks audio on pointerup/touchend, not pointerdown.
+    if (sound && soundOn && sound.ctx.state !== 'running') sound.ctx.resume();
   }
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', endDrag);
@@ -273,12 +532,42 @@
 
     const w = canvas.width, h = canvas.height;
     const pixel = w / innerWidth;
+    const cell = Math.min(h * .8, w * 1.5) * .15;
+
+    const wandering = !pointer || now - pointerAt > 8000;
+    const roam = still ? 0 : 1;
+    const target = wandering
+      ? { x: roam * .22 * innerWidth * Math.sin(t * .13), y: roam * .2 * innerHeight * Math.sin(t * .09 + 1) }
+      : pointer;
+    const follow = Math.min(1, dt * (wandering ? 1 : 7));
+    light.x += (target.x - light.x) * follow;
+    light.y += (target.y - light.y) * follow;
+    // Map the light into facet space exactly as the shader maps pixels (bulge, view turn, cell).
+    const lx = light.x * pixel, ly = light.y * pixel;
+    const bulge = 1 - .12 * Math.exp(-(lx * lx + ly * ly) / (h * h * .25));
+    const cv = Math.cos(view), sv = Math.sin(view);
+    const lu = [(cv * lx - sv * ly) * bulge / cell, (sv * lx + cv * ly) * bulge / cell];
+    const along = DIMS.map(d => d.dir[0] * lu[0] + d.dir[1] * lu[1]);
+    const psi = DIMS.map((d, k) => d.freq * d.gear * along[k] + (still ? 0 : d.drift * t));
+
+    if (sound) {
+      const rate = (view - lastView) / Math.max(dt, 1 / 240);
+      audioVelocity += (rate - audioVelocity) * Math.min(1, dt * 8);
+      sound.update({
+        velocity: audioVelocity, chamber, t,
+        x: light.x / (innerWidth / 2), y: light.y / (innerHeight / 2),
+        agree: DIMS.map((d, k) => .5 + .5 * Math.cos(d.freq * along[k] - psi[k])),
+      });
+    }
+    lastView = view;
     const open = still ? 1 : 1 - (1 - Math.min(1, t / 2.6)) ** 3;
     const small = Math.min(.47 * h, .57 * w), big = .75 * Math.hypot(w, h);
 
     gl.uniform2f(U.uRes, w, h);
     gl.uniform1f(U.uPixel, pixel);
-    gl.uniform1f(U.uCell, Math.min(h * .8, w * 1.5) * .15);
+    gl.uniform1f(U.uCell, cell);
+    gl.uniform2f(U.uLight, ...lu);
+    gl.uniform1fv(U.uPsi, psi);
     gl.uniform1f(U.uView, view);
     gl.uniform1f(U.uChamber, chamber);
     gl.uniform2f(U.uSlide, ...slide);
