@@ -177,20 +177,50 @@
     };
   }
 
+  // Each visit gets its own palette: a random base hue and a harmony scheme placing 3-4 hue
+  // families around it. Each family is strong in some regions of the sheet and weak in others,
+  // so the mix shifts as the chamber turns and drifts.
+  function makePalette(r) {
+    const base = 360 * r();
+    const SCHEMES = [[0, 25, -25], [0, 180, 30], [0, 120, 240], [0, 150, 210], [0, 35, 70, 190], [0, -40, 140]];
+    const families = SCHEMES[Math.floor(r() * SCHEMES.length)].map((offset, i) => ({
+      hue: base + offset + 20 * (r() - .5), spread: 8 + 22 * r(),
+      sat: 38 + 37 * r(), light: 20 + 14 * r(),
+      weight: i ? .2 + .5 * r() : 2.4,
+      fx: 1 + 2 * r(), fy: 1 + 2 * r(), px: r(), py: r(),
+    }));
+    return { base, families };
+  }
+
+  // h in degrees, s and l in 0..1.
+  function hslRgb(h, s, l) {
+    h = ((h % 360) + 360) % 360;
+    const a = s * Math.min(l, 1 - l), k = n => (n + h / 30) % 12;
+    return [0, 8, 4].map(n => l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1)));
+  }
+
+  // A light tint leaning toward a hue, averaging about 1 so it colours without dimming.
+  function tint(hue, lean) {
+    const c = hslRgb(hue, .8, .55), mean = (c[0] + c[1] + c[2]) / 3;
+    return c.map(v => 1 + lean * (v / mean - 1));
+  }
+
   // The "object chamber": a sheet of overlapping petals with dotted veins.
-  function paintChamber(size, seed) {
+  function paintChamber(size, seed, palette) {
     const c = document.createElement('canvas');
     c.width = c.height = size;
     const g = c.getContext('2d');
     const r = rng(seed);
+    const fams = palette.families;
 
-    g.fillStyle = '#0a1240';
+    g.fillStyle = `hsl(${palette.base}, 65%, 9%)`;
     g.fillRect(0, 0, size, size);
     for (let i = 0; i < 40; i++) {
       const x = r() * size, y = r() * size, rad = size * (.08 + .15 * r());
+      const f = fams[Math.floor(r() * fams.length)];
       const grad = g.createRadialGradient(x, y, 0, x, y, rad);
-      grad.addColorStop(0, `hsla(${225 + 30 * r()}, 80%, ${12 + 14 * r()}%, .7)`);
-      grad.addColorStop(1, 'hsla(230, 80%, 10%, 0)');
+      grad.addColorStop(0, `hsla(${f.hue + f.spread * (r() - .5)}, 75%, ${10 + 14 * r()}%, .7)`);
+      grad.addColorStop(1, `hsla(${f.hue}, 75%, 9%, 0)`);
       g.fillStyle = grad;
       g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
     }
@@ -198,9 +228,16 @@
     for (let i = 0; i < 650; i++) {
       const x = (r() * 1.1 - .05) * size, y = (r() * 1.1 - .05) * size;
       const len = size * (.08 + .13 * r() ** 1.5), wid = len * (.26 + .16 * r());
-      const pick = r();
-      const hue = pick < .8 ? 214 + 22 * r() : pick < .88 ? 180 + 14 * r() : 252 + 20 * r();
-      const sat = 60 + 25 * r(), light = 26 + 38 * r();
+      const weights = fams.map(f => f.weight * (.08 + (.5 + .5 * Math.sin(6.2832 * (f.fx * x / size + f.px)) * Math.sin(6.2832 * (f.fy * y / size + f.py))) ** 2));
+      let pick = r() * weights.reduce((a, b) => a + b), at = 0;
+      while (at < fams.length - 1 && (pick -= weights[at]) >= 0) at++;
+      const f = fams[at];
+      const spark = r() < .03; // the odd petal of any colour at all
+      const hue = spark ? 360 * r() : f.hue + f.spread * (r() - .5) * 2;
+      const sat = (spark ? 70 : f.sat) + 15 * (r() - .5);
+      // Yellows and greens read far brighter than blues at the same HSL lightness; even that out.
+      const [cr, cg, cb] = hslRgb(hue, 1, .5);
+      const light = (f.light + 6 + 38 * r()) * (1.2 - .55 * (.3 * cr + .55 * cg + .15 * cb));
 
       g.save();
       g.translate(x, y);
@@ -261,6 +298,7 @@
   uniform vec2 uLight;     // the pointer's light, in the same space as u below
   uniform sampler2D uHall; // eased light per sub-facet; see updateHall
   uniform int uK;          // index offset of sub-facet (0, 0) in uHall
+  uniform vec3 uTintA, uTintB, uGlow; // palette-led colours of the two flare families and the light
   out vec4 color;
 
   mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
@@ -317,7 +355,7 @@
     // Dark facets lose colour, lit ones gain it; the light's own image is added as glow.
     vec4 lv; vec2 off;
     hallAt(u, lv, off);
-    vec3 light = vec3(lv.x) + vec3(1., 1., 1.08) * 1.1 * lv.y + vec3(.72, .98, 1.2) * 1.6 * lv.z + vec3(1.15, .78, 1.15) * 1.4 * lv.w;
+    vec3 light = vec3(lv.x) + vec3(1., 1., 1.08) * 1.1 * lv.y + uTintA * 1.6 * lv.z + uTintB * 1.4 * lv.w;
     light = max(light, .5 + .5 * light); // halves any darkening, leaves brightening alone
     float unused;
     vec2 toImage = p - fold(uLight, unused) - off;
@@ -326,7 +364,7 @@
     c *= light;
     float lum = dot(c, vec3(.3, .55, .15));
     c = max(vec3(0.), mix(vec3(lum), c, mix(.72, 1.35, smoothstep(.3, 1.4, level))));
-    c += vec3(.55, .72, 1.) * .35 * spot;
+    c += uGlow * .35 * spot;
     // Soft shoulder so bright facets bloom toward white instead of clipping.
     c = mix(c, .8 + (c - .8) / (1. + 1.6 * (c - .8)), step(.8, c));
 
@@ -365,13 +403,19 @@
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
   gl.useProgram(prog);
   const U = {};
-  for (const name of ['uRes', 'uPixel', 'uCell', 'uView', 'uChamber', 'uSlide', 'uReach', 'uRim', 'uTime', 'uTex', 'uLight', 'uHall', 'uK']) {
+  for (const name of ['uRes', 'uPixel', 'uCell', 'uView', 'uChamber', 'uSlide', 'uReach', 'uRim', 'uTime', 'uTex', 'uLight', 'uHall', 'uK', 'uTintA', 'uTintB', 'uGlow']) {
     U[name] = gl.getUniformLocation(prog, name);
   }
 
+  const seed = (Math.random() * 1e9) | 0, palette = makePalette(rng(seed ^ 0x5bd1e995));
+  const fams = palette.families;
+  gl.uniform3fv(U.uTintA, tint(fams[1].hue, .35));
+  gl.uniform3fv(U.uTintB, tint(fams[2].hue, .35));
+  gl.uniform3fv(U.uGlow, hslRgb(fams[0].hue, .7, .74));
+
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, paintChamber(2048, (Math.random() * 1e9) | 0));
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, paintChamber(2048, seed, palette));
   gl.generateMipmap(gl.TEXTURE_2D);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
